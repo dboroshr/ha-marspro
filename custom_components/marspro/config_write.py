@@ -27,7 +27,14 @@ VERIFY_DELAY = 2.0
 
 
 class ConfigWriteError(Exception):
-    """The write was refused before anything was sent to the device."""
+    """The write was refused before anything was sent to the device.
+
+    ``code`` names the reason for callers that show their own message.
+    """
+
+    def __init__(self, message: str, code: str = "refused") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def config_root(reply) -> dict:

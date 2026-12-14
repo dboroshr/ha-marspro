@@ -36,6 +36,7 @@ from .const import (
 from .api import AuthError, MarsProAPI, parse_alarm_feed
 from .alarms import AlarmTracker, alarm_snapshot, resolve_alarm_cause
 from .config_write import ConfigWriteError, async_write_config_value
+from .plan_write import async_read_plan, async_write_plan
 from .mqtt_client import MarsProMQTT
 from .probe import build_report, probe_device
 from .wake import WakeTracker
@@ -77,6 +78,19 @@ SERVICE_SET_CONFIG_VALUE_SCHEMA = vol.Schema(
         ),
         vol.Optional("value"): vol.Any(bool, int, float, cv.string),
         vol.Optional("rewrite_only", default=False): cv.boolean,
+    }
+)
+
+# Growth plan of a controller (see plan_write.py): read it, replace it whole.
+SERVICE_GET_PLAN = "get_plan"
+SERVICE_GET_PLAN_SCHEMA = vol.Schema({vol.Optional("serial"): cv.string})
+SERVICE_SET_PLAN = "set_plan"
+SERVICE_SET_PLAN_SCHEMA = vol.Schema(
+    {
+        vol.Optional("serial"): cv.string,
+        vol.Required("plan"): dict,
+        vol.Optional("if_current"): dict,
+        vol.Optional("dry_run", default=False): cv.boolean,
     }
 )
 
@@ -559,6 +573,62 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             result.get("ack_code"), len(result.get("changed_on_device") or []),
         )
         return result
+
+    async def _plan_controller(call: ServiceCall) -> dict:
+        """The one controller a plan action is about; admin callers only."""
+        if call.context.user_id:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if user is None or not user.is_admin:
+                raise Unauthorized()
+        targets = [d for d in devices if d["productType"] in SUPPORTED_TYPES]
+        serial = call.data.get("serial")
+        if serial:
+            targets = [d for d in targets if d["serial"] == serial]
+        if len(targets) != 1:
+            raise HomeAssistantError(
+                f"{len(targets)} controller(s) match; pass `serial` to pick exactly one."
+            )
+        return targets[0]
+
+    async def async_get_plan(call: ServiceCall):
+        """What the controller holds: its growth plan, manual targets, run state."""
+        device = await _plan_controller(call)
+        who = {"serial": device["serial"], "name": device.get("name")}
+        try:
+            result = await async_read_plan(mqtt, device["serial"], device["model"])
+        except ConfigWriteError as err:
+            # Returned, not raised: the REST API hides the text of a raised error.
+            return {"ok": False, "error": err.code, "detail": str(err), **who}
+        return {"ok": True, **who, **result}
+
+    async def async_set_plan(call: ServiceCall):
+        """Replace the controller's growth plan as a whole (see plan_write.py)."""
+        device = await _plan_controller(call)
+        who = {"serial": device["serial"], "name": device.get("name")}
+        try:
+            result = await async_write_plan(
+                mqtt, device["serial"], device["model"], call.data["plan"],
+                call.data.get("if_current"), call.data["dry_run"],
+            )
+        except ConfigWriteError as err:
+            return {"ok": False, "error": err.code, "detail": str(err), **who}
+        if not call.data["dry_run"]:
+            _LOGGER.warning(
+                "Mars Pro: set_plan %r, %s stage(s) -> ack=%s, stored as sent=%s",
+                call.data["plan"].get("label"), result.get("stages_sent"),
+                result.get("ack_code"), result.get("stored_as_sent"),
+            )
+        return {"ok": True, **who, **result}
+
+    for name, handler, schema in (
+        (SERVICE_GET_PLAN, async_get_plan, SERVICE_GET_PLAN_SCHEMA),
+        (SERVICE_SET_PLAN, async_set_plan, SERVICE_SET_PLAN_SCHEMA),
+    ):
+        if not hass.services.has_service(DOMAIN, name):
+            hass.services.async_register(
+                DOMAIN, name, handler, schema=schema,
+                supports_response=SupportsResponse.ONLY,
+            )
 
     if not hass.services.has_service(DOMAIN, SERVICE_SET_CONFIG_VALUE):
         hass.services.async_register(
