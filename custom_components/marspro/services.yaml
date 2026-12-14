@@ -73,3 +73,46 @@ generate_device_report:
           min: 3
           max: 60
           unit_of_measurement: seconds
+
+set_config_value:
+  name: Set one configuration value (experiment)
+  description: >
+    EXPERIMENT, not part of the upstream integration. Changes ONE existing
+    value inside the controller's configuration file: the object at key_path
+    is read from the device, one value in it is changed, the whole object is
+    written back, and the configuration is read again. The result says what
+    the device acknowledged and what actually changed. Nothing is written if
+    the device does not answer the first read. This changes how the controller
+    regulates - use it only on a value you can put back in the Mars Pro app.
+  fields:
+    serial:
+      name: Serial
+      description: The controller to write to. Only needed with several controllers.
+      required: false
+      selector:
+        text:
+    key_path:
+      name: Key path
+      description: The object the device replaces, for example ["plan"] or ["target", "humi"].
+      required: true
+      selector:
+        object:
+    field_path:
+      name: Field path
+      description: Path of the value inside that object, for example ["stage", 0, "target", "humi", "targetDay"].
+      required: false
+      selector:
+        object:
+    value:
+      name: Value
+      description: The new value. It must be of the same kind as the current one.
+      required: false
+      selector:
+        object:
+    rewrite_only:
+      name: Rewrite only
+      description: Write the object back unchanged, to test whether the device accepts the write at all.
+      required: false
+      default: false
+      selector:
+        boolean:
