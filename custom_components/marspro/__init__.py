@@ -13,7 +13,9 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.const import Platform, __version__ as HA_VERSION
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError, Unauthorized,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.loader import async_get_integration
@@ -34,6 +36,7 @@ from .const import (
 from .api import AuthError, MarsProAPI, parse_alarm_feed
 from .alarms import AlarmTracker, alarm_snapshot, resolve_alarm_cause
 from .climate_config import CONFIG_POLL_SECONDS, config_file, missing_blocks
+from .config_write import ConfigWriteError, async_write_config_value
 from .mqtt_client import MarsProMQTT
 from .probe import build_report, probe_device
 from .wake import WakeTracker
@@ -64,6 +67,21 @@ SERVICE_GENERATE_REPORT_SCHEMA = vol.Schema(
 )
 
 # Read-only diagnostic: the cloud's server-side alarm log. One page by default.
+# EXPERIMENT (see config_write.py): change one existing value inside the
+# controller's configuration file, read-modify-write of the whole object.
+SERVICE_SET_CONFIG_VALUE = "set_config_value"
+SERVICE_SET_CONFIG_VALUE_SCHEMA = vol.Schema(
+    {
+        vol.Optional("serial"): cv.string,
+        vol.Required("key_path"): vol.All(cv.ensure_list, vol.Length(min=1), [cv.string]),
+        vol.Optional("field_path", default=list): vol.All(
+            cv.ensure_list, [vol.Any(int, cv.string)]
+        ),
+        vol.Optional("value"): vol.Any(bool, int, float, cv.string),
+        vol.Optional("rewrite_only", default=False): cv.boolean,
+    }
+)
+
 SERVICE_FETCH_ALARM_FEED_SCHEMA = vol.Schema(
     {
         vol.Optional("page", default=1): vol.All(
@@ -533,6 +551,48 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             page, result.get("code"), result.get("count"),
         )
         return result
+
+    async def async_set_config_value(call: ServiceCall):
+        """EXPERIMENT: change one existing value in the configuration file."""
+        if call.context.user_id:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if user is None or not user.is_admin:
+                raise Unauthorized()
+        targets = [d for d in devices if d["productType"] in SUPPORTED_TYPES]
+        serial = call.data.get("serial")
+        if serial:
+            targets = [d for d in targets if d["serial"] == serial]
+        if len(targets) != 1:
+            raise HomeAssistantError(
+                f"{len(targets)} controller(s) match; pass `serial` to pick exactly one."
+            )
+        rewrite_only = call.data["rewrite_only"]
+        if not rewrite_only and "value" not in call.data:
+            raise HomeAssistantError("`value` is required unless rewrite_only is set.")
+        device = targets[0]
+        try:
+            result = await async_write_config_value(
+                mqtt, device["serial"], device["model"], call.data["key_path"],
+                call.data["field_path"], call.data.get("value"), rewrite_only,
+            )
+        except ConfigWriteError as err:
+            raise HomeAssistantError(str(err)) from err
+        _LOGGER.warning(
+            "Mars Pro: set_config_value %s %s -> %s (ack=%s, changed=%s)",
+            "/".join(call.data["key_path"]), call.data["field_path"],
+            "rewrite" if rewrite_only else call.data.get("value"),
+            result.get("ack_code"), len(result.get("changed_on_device") or []),
+        )
+        return result
+
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_CONFIG_VALUE):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SET_CONFIG_VALUE,
+            async_set_config_value,
+            schema=SERVICE_SET_CONFIG_VALUE_SCHEMA,
+            supports_response=SupportsResponse.ONLY,
+        )
 
     if not hass.services.has_service(DOMAIN, SERVICE_FETCH_ALARM_FEED):
         hass.services.async_register(
